@@ -1,8 +1,8 @@
 # Trilium ETAPI — Full Endpoint Reference
 
-Source: official ETAPI Redoc (`/rest-api/etapi/`, OpenAPI 3.0.3). All paths below are prefixed with `/etapi`. Every endpoint requires the `Authorization` header except `/auth/login`.
+Based on [TriliumNext v0.108.1 OpenAPI](https://github.com/TriliumNext/Trilium/blob/v0.108.1/apps/server/src/assets/etapi.openapi.yaml) and checked against the released server. Prefix the operations below with `/etapi`. Send `Authorization` except for password login. The instance also serves its own spec at `GET /etapi/etapi.openapi.yaml` without a token. See [development-only operations](#development-only-operations) for additions on `main`.
 
-For the separate Internal API docs (`/rest-api/internal/`), paths are prefixed with `/api` and most authenticated endpoints require a logged-in session, not just an ETAPI token.
+The [Internal API](https://github.com/TriliumNext/Trilium/blob/v0.108.1/apps/server/internal.openapi.yaml) uses its own paths. Ordinary authenticated `/api/...` requests need a web session.
 
 ## Servers
 
@@ -30,11 +30,11 @@ Create a note and place it in the tree.
 | `prefix` | | Branch-specific title prefix (when the same note is mounted in multiple places) |
 | `isExpanded` | | Folder default-expanded state |
 | `noteId` | | Force a specific noteId (rarely needed) |
-| `branchId` | | Force a specific branchId (rarely needed) |
 | `dateCreated` | | Local datetime override |
 | `utcDateCreated` | | UTC datetime override |
+| `utcDateModified` | | UTC modification time override. The server derives `dateModified`. |
 
-**Response**: `201 NoteWithBranch` (contains the new `note` and `branch`).
+Expect `201 NoteWithBranch` with `note` and `branch`. A duplicate `noteId` produces `409 NOTE_ALREADY_EXISTS`. Omit `branchId` even though it appears in the schema. The [v0.108.1 handler](https://github.com/TriliumNext/Trilium/blob/v0.108.1/apps/server/src/etapi/notes.ts) rejects it with `400 PROPERTY_NOT_ALLOWED`. Read `branch.branchId` from the response. For a binary file or image, create it with `content: ""` and upload the bytes separately. Images need an `image/*` MIME type.
 
 ### `GET /notes` — search
 **Query params**:
@@ -64,39 +64,43 @@ Create a note and place it in the tree.
 Returns note metadata (`Note`, no content).
 
 ### `PATCH /notes/{noteId}`
-Patches `title`, `type`, `mime`, `dateCreated`, `utcDateCreated` only. Use the content endpoint below to change content. Body is a partial `Note`. Response 200 = updated `Note`.
+Send a subset of `title`, `type`, `mime`, `dateCreated`, `utcDateCreated` and `utcDateModified`. Returns the updated `Note` (200). When migrating notes, restore `utcDateModified` after the final content write.
 
 ### `DELETE /notes/{noteId}`
 Deletes the note. Response 204.
 
 ### `GET /notes/{noteId}/content`
-Returns a `text/html` string (or raw bytes for code/file/image).
+Returns raw content with the note's MIME type. Protected content is unavailable through ETAPI, even during a protected session.
 
 ### `PUT /notes/{noteId}/content`
-**Body**: `text/plain` (even if the content is HTML, use `text/plain` content-type). Response 204.
+Send the raw body as `text/plain` for text including HTML, or `application/octet-stream` for binary data. Use `--data-binary @file` to preserve the bytes. Response 204.
 
-### `GET /notes/{noteId}/export?format=html|markdown`
-Returns a ZIP (`application/zip`). Use `noteId=root` to export the whole document.
+### `GET /notes/{noteId}/export`
+Returns a ZIP (`application/zip`). Use `noteId=root` for the whole document. The `format` query accepts `html` (default), `markdown` or `share`. HTML and Markdown exports replace protected notes with placeholders and omit their attachments. A share export fails with `NOTE_IS_PROTECTED` if the subtree contains a protected note.
 
 ### `POST /notes/{noteId}/import`
-Imports a ZIP into the given note. Response 201 = `NoteWithBranch`.
+Send the ZIP itself as `application/zip` or `application/octet-stream`. A missing or empty archive can return `400 ZIP_FILE_REQUIRED`. Expect `201 NoteWithBranch`.
 
-The OpenAPI schema does not declare a request body even though the endpoint description says it imports a ZIP. Validate this endpoint against the target Trilium version with a short curl timeout before relying on it in automation.
+```bash
+curl -fsS --max-time 60 "$TRILIUM_URL/etapi/notes/$NOTE_ID/import" \
+  -H "Authorization: $TRILIUM_TOKEN" -H 'Content-Type: application/zip' \
+  --data-binary @subtree.zip | jq -er '.note.noteId'
+```
 
-### `POST /notes/{noteId}/revision?format=html|markdown`
-Creates a revision snapshot of the note. Response 204.
+### `POST /notes/{noteId}/revision`
+Snapshots the stored content (204). No query is needed. The v0.108.1 handler accepts an optional JSON body such as `{"description":"Before import"}`. The `format` query in OpenAPI has no effect on this handler.
 
 ### `GET /notes/{noteId}/revisions`
-Returns revisions for the note. Response 200 = `Revision[]`.
+Returns `Revision[]` (200), omitting protected revisions.
 
 ### `GET /notes/{noteId}/attachments`
 Returns attachments owned by the note. Response 200 = `Attachment[]`.
 
 ### `POST /notes/{noteId}/undelete`
-Restores a deleted note. Response 200 = restored note or `NoteWithBranch` depending on server version.
+The note must be deleted with at least one surviving parent. Expect `200 {"success":true}`. Fetch the note separately for its metadata.
 
 ### `GET /notes/history?ancestorNoteId={noteId}`
-Returns recent note changes. `ancestorNoteId` is optional and defaults to `root`.
+Returns `RecentChange[]` for creations, edits and deletions. `ancestorNoteId` defaults to `root`. For deleted notes, check `canBeUndeleted`.
 
 ### `GET /revisions/{revisionId}`
 Returns revision metadata.
@@ -128,7 +132,7 @@ Create or update a branch. If the parent-child branch already exists, this updat
 Returns the `Branch`.
 
 ### `PATCH /branches/{branchId}`
-**Patches `prefix` and `notePosition` only.** Re-parenting requires DELETE + POST a new branch.
+The [v0.108.1 handler](https://github.com/TriliumNext/Trilium/blob/v0.108.1/apps/server/src/etapi/branches.ts) accepts `prefix`, `notePosition` and `isExpanded`, including the last field omitted from the OpenAPI description. To move a note, create the destination branch first, verify its child and parent IDs, then delete the distinct old branch.
 
 ### `DELETE /branches/{branchId}`
 **Warning**: if this is the last branch of the (child) note, the note is deleted too. Response 204.
@@ -143,6 +147,7 @@ Create a single attribute.
 **Body** (`Attribute`):
 | Field | Notes |
 |-------|-------|
+| `attributeId` | Optional custom ID. A duplicate returns `409 ATTRIBUTE_ALREADY_EXISTS`. |
 | `noteId` | Note to attach to |
 | `type` | `label` or `relation` |
 | `name` | Attribute name (`^[^\s]+`, no whitespace) |
@@ -173,11 +178,11 @@ Attachments hang off a Note or a Revision (the `ownerId` field).
 **Body** (`CreateAttachment`):
 | Field | Notes |
 |-------|-------|
-| `ownerId` | Owning noteId or revisionId |
+| `ownerId` | Use an existing noteId. The [create handler](https://github.com/TriliumNext/Trilium/blob/v0.108.1/apps/server/src/etapi/attachments.ts) looks up a note even though the schema also mentions revision IDs. |
 | `role` | Purpose string, e.g. `image`, `file` |
 | `mime` | MIME type |
 | `title` | Display name |
-| `content` | Content |
+| `content` | Optional text. For binary content, omit it and PUT the bytes after creation. |
 | `position` | int |
 
 **Response 201**: `Attachment`.
@@ -192,22 +197,23 @@ Returns attachment metadata (no content). Includes `contentLength`, `blobId`, et
 Response 204.
 
 ### `GET /attachments/{attachmentId}/content`
-Returns raw content.
+Returns raw content with the attachment's MIME type. Protected attachments cannot be read or modified through the content endpoint.
 
 ### `PUT /attachments/{attachmentId}/content`
-**Body**: `text/plain`. Response 204.
+Send `text/plain` for text or `application/octet-stream` for raw bytes. Response 204.
 
 ---
 
 ## Calendar / Inbox
 
-These GETs auto-create on demand: the first hit for a given day/week/month/year creates the corresponding note.
+These GETs may create persistent notes. Avoid them for read-only checks.
 
 | Endpoint | Path param | Notes |
 |----------|-----------|-------|
 | `GET /inbox/{date}` | `YYYY-MM-DD` | Inbox (the note tagged `#inbox`, or that date's day note) |
 | `GET /calendar/days/{date}` | `YYYY-MM-DD` | Day note |
-| `GET /calendar/weeks/{week}` | `YYYY-Www` in current docs; some versions accept `YYYY-MM-DD` | Week note |
+| `GET /calendar/week-first-day/{date}` | `YYYY-MM-DD` | Day note for the configured start of that week. Works without week notes. |
+| `GET /calendar/weeks/{week}` | ISO `YYYY-Www`, e.g. `2026-W03` | Week note. Requires `#enableWeekNote` on the calendar root. Disabled returns `404 WEEK_NOT_FOUND`. Invalid input returns `400 WEEK_INVALID`. |
 | `GET /calendar/months/{month}` | `YYYY-MM` | Month note |
 | `GET /calendar/years/{year}` | `YYYY` | Year note |
 
@@ -221,14 +227,15 @@ All return `Note`.
 Call after bulk-updating `branch.notePosition` so connected clients receive the new ordering immediately. Response 204.
 
 ### `POST /auth/login`
-**No token required.** Body: `{"password": "..."}`. Response 201: `{"authToken": "..."}`. Repeated failures → 429.
+No token required. Send JSON with `password` and optionally `tokenName`. When TOTP is enabled, include a fresh `totpToken` string. Each code is single-use. Expect `201 {"authToken":"..."}`. A 401 can mean `TOTP_REQUIRED`, `WRONG_TOTP` or `WRONG_PASSWORD`. Repeated failures can trigger 429.
 
 ### `POST /auth/logout`
 Invalidates the current token. Response 204.
 
 ### `GET /app-info`
 Returns `AppInfo`:
-- `appVersion` (e.g. `0.50.2`)
+- `appVersion` (e.g. `0.108.1`)
+- `nodeVersion` (also returned by the v0.108.1 server)
 - `dbVersion` (int)
 - `syncVersion` (int)
 - `buildDate`, `buildRevision`
@@ -237,6 +244,9 @@ Returns `AppInfo`:
 - `utcDateTime`
 
 Useful as a health/version check.
+
+### `GET /metrics`
+Returns Prometheus text by default (`format=prometheus`). Use `format=json` for `version`, `database`, `noteTypes`, `attachmentTypes`, `statistics` and `timestamp`. These are aggregate measurements.
 
 ### `PUT /backup/{backupName}`
 The name becomes `backup-<name>.db`, written to the server's `dataDirectory/backup/`. `backupName` matches `[a-zA-Z0-9_]{1,32}`. Response 204.
@@ -269,12 +279,13 @@ The name becomes `backup-<name>.db`, written to the server's `dataDirectory/back
 | `parentBranchIds` | RO | |
 | `childBranchIds` | RO | |
 | `dateCreated` / `utcDateCreated` | RW | LocalDateTime / UtcDateTime |
-| `dateModified` / `utcDateModified` | RO | |
+| `dateModified` | RO | Derived from the UTC value |
+| `utcDateModified` | RW | UtcDateTime |
 
 ### `Branch`
 | Field | RW |
 |-------|----|
-| `branchId` | RW |
+| `branchId` | RO |
 | `noteId` (child) | RO |
 | `parentNoteId` | RO |
 | `prefix` | RW |
@@ -309,7 +320,7 @@ The name becomes `backup-<name>.db`, written to the server's `dataDirectory/back
 | `contentLength` | int32 |
 
 ### `Error`
-All error responses:
+Check HTTP status first. ETAPI errors usually carry this JSON shape, but rate limits, proxies and some server errors may return plain text.
 ```json
 {
   "status": 400,
@@ -328,5 +339,27 @@ All error responses:
 | 200 | OK (GET / PATCH) |
 | 201 | Created (POST resource) |
 | 204 | No Content (DELETE / PUT content / backup / refresh-ordering) |
-| 400 / 401 / 403 / 404 | Error, body is `Error` |
+| 400 / 401 / 403 / 404 | Invalid input, missing authentication, forbidden or missing resource |
+| 409 | Conflicting ID |
 | 429 | `/auth/login` rate-limited |
+
+## Development-only operations
+
+The [main snapshot at b50ec8d](https://github.com/TriliumNext/Trilium/blob/b50ec8d34e4268230c785e0134a5b6270aac1bc2/apps/server/src/assets/etapi.openapi.yaml) adds these operations beyond v0.108.1. Check the instance spec before calling them. Notifications and reminder answers can sync across devices.
+
+| Operation | Request and result |
+|-----------|--------------------|
+| `GET /notifications` | Filter by `tag`, `category` or `state`. Returns `notifications` and `version`. With the previous `version` and optional `wait` (1–60 seconds), unchanged results yield 204. |
+| `POST /notifications` | Include a `title`, `noteId` or internal `link`. Reusing an ID can replace an entry. Supply the same `id` and `raisedAt` for safe retries. |
+| `PATCH /notifications` | Select by filter or explicit `all=true`. Send `{"state":"seen"}` or `{"state":"read"}`. |
+| `DELETE /notifications` | Select by filter or explicit `all=true`. Persistent entries remain. |
+| `GET /notifications/{id}` | Read one notification. |
+| `PATCH /notifications/{id}` | Update state or edit the issuing token's text, progress or actions. |
+| `DELETE /notifications/{id}` | Dismiss one entry, including a persistent one. Use the reminder routes for reminders. |
+| `GET /notifications/{id}/reminder` | Read `raisedAt` and available reminder actions before answering. |
+| `POST /notifications/{id}/snooze` | Send `raisedAt` and optionally `duration` such as `15m`. |
+| `POST /notifications/{id}/dismiss` | Send `raisedAt`. Include `start` only for an eligible reschedule. |
+| `PUT /transient-notifications/{id}` | Show local progress with a `title` or `noteId`. Expires a minute after the last update. |
+| `DELETE /transient-notifications/{id}` | End local progress with the issuing token. |
+| `GET /reminders` | URL-encode the required `range`, e.g. `TODAY -> TODAY+6`. Returns `results`. Manage reminder definitions via the `#reminder` label. |
+| `POST /plugins` | Installs or replaces a `.triliumplugin` package as `application/octet-stream` when `pluginsEnabled` is set. `reload=true` reloads all clients. Only use for a requested installation. |

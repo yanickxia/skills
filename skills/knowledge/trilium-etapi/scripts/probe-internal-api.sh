@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
 url=${TRILIUM_URL:-}
 timeout=${TRILIUM_CURL_TIMEOUT:-8}
 etapi_token=${TRILIUM_TOKEN:-}
@@ -20,12 +19,13 @@ Usage: TRILIUM_URL=http://localhost:37840 scripts/probe-internal-api.sh
 Safely probes Trilium Internal API availability. It does not run destructive
 endpoints. Authenticated Internal API requests need one of:
 
-  TRILIUM_INTERNAL_TOKEN="..."       sent as Authorization: Bearer ...
+  TRILIUM_INTERNAL_TOKEN="..."       only for custom servers accepting Bearer auth
   TRILIUM_SESSION_COOKIE="..."       sent as Cookie: ...
-  TRILIUM_PASSWORD="..."             used to mint an Internal API token via /api/login/token
+  TRILIUM_PASSWORD="..."             log in via POST /login with a temporary cookie jar
 
 Optional:
-  TRILIUM_TOKEN="..."                proves ETAPI tokens do not authenticate /api
+  TRILIUM_TOTP_TOKEN="..."           current code if password login requires TOTP
+  TRILIUM_TOKEN="..."                check the ETAPI auth boundary on /api
   TRILIUM_INTERNAL_REQUIRE_AUTH=1    fail if no Internal API auth is available
 USAGE
 }
@@ -60,27 +60,25 @@ detect_url() {
 
 request_code() {
   local outfile=$1 endpoint=$2 auth_mode=${3:-none}
-  shift 3 || true
-  local -a auth_args=()
-
   case "$auth_mode" in
-    none) ;;
-    etapi-raw) auth_args=(-H "Authorization: $etapi_token") ;;
-    etapi-bearer) auth_args=(-H "Authorization: Bearer $etapi_token") ;;
+    none) set -- ;;
+    etapi-raw) set -- -H "Authorization: $etapi_token" ;;
+    etapi-bearer) set -- -H "Authorization: Bearer $etapi_token" ;;
     etapi-basic)
       local basic
       basic=$(printf 'etapi:%s' "$etapi_token" | base64 | tr -d '\n')
-      auth_args=(-H "Authorization: Basic $basic")
+      set -- -H "Authorization: Basic $basic"
       ;;
-    internal-token) auth_args=(-H "Authorization: Bearer $internal_token") ;;
-    cookie) auth_args=(-H "Cookie: $session_cookie") ;;
+    internal-token) set -- -H "Authorization: Bearer $internal_token" ;;
+    cookie) set -- -H "Cookie: $session_cookie" ;;
+    login) set -- -b "$tmpdir/cookies" ;;
     *)
       printf 'FAIL: unknown auth mode: %s\n' "$auth_mode" >&2
       exit 2
       ;;
   esac
 
-  curl -sS --max-time "$timeout" -o "$outfile" -w '%{http_code}' "$url$endpoint" "${auth_args[@]}" "$@" || true
+  curl -sS --max-time "$timeout" -o "$outfile" -w '%{http_code}' "$url$endpoint" "$@"
 }
 
 ok() {
@@ -98,11 +96,6 @@ fail() {
 
 detect_url
 url=${url%/}
-
-endpoints_file="$tmpdir/internal-endpoints.txt"
-"$script_dir/list-api-endpoints.sh" --kind internal >"$endpoints_file"
-endpoint_count=$(wc -l <"$endpoints_file" | tr -d ' ')
-printf 'internal endpoints discovered: %s\n' "$endpoint_count"
 
 health_out="$tmpdir/health.out"
 health_code=$(request_code "$health_out" /api/health-check none)
@@ -148,16 +141,13 @@ if [[ -n "$internal_token" ]]; then
 elif [[ -n "$session_cookie" ]]; then
   auth_mode=cookie
 elif [[ -n "$password" ]]; then
-  token_out="$tmpdir/login-token.out"
-  token_code=$(curl -sS --max-time "$timeout" -o "$token_out" -w '%{http_code}' \
-    -X POST "$url/api/login/token" \
-    -H 'Content-Type: application/json' \
-    --data-binary "$(printf '%s' "$password" | jq -Rs '{password: ., tokenName: "codex-internal-api-probe"}')")
-  [[ "$token_code" == "201" ]] || fail "POST /api/login/token returned $token_code: $(head -c 200 "$token_out")"
-  internal_token=$(jq -r '.authToken // empty' "$token_out")
-  [[ -n "$internal_token" ]] || fail 'POST /api/login/token did not return authToken'
-  auth_mode=internal-token
-  ok 'POST /api/login/token'
+  # /api/login/token issues an ETAPI token, which cannot open a web session.
+  login_code=$(jq -nc '{password:env.TRILIUM_PASSWORD, totpToken:(env.TRILIUM_TOTP_TOKEN // "")}' |
+    curl -sS --max-time "$timeout" -o /dev/null -w '%{http_code}' \
+      -c "$tmpdir/cookies" "$url/login" -H 'Content-Type: application/json' --data-binary @-)
+  [[ "$login_code" == "302" ]] || fail "POST /login returned $login_code"
+  auth_mode=login
+  ok 'POST /login'
 fi
 
 if [[ -z "$auth_mode" ]]; then
@@ -173,10 +163,10 @@ safe_gets=(
   /api/app-info
   /api/tree
   /api/options
-  /api/attribute-names
-  /api/autocomplete/notesCount
-  /api/search/codex-etapi-probe-no-match
-  /api/quick-search/codex-etapi-probe-no-match
+  '/api/attribute-names?type=label&query=codex-etapi-probe-no-match'
+  '/api/autocomplete?query=codex-etapi-probe-no-match'
+  '/api/search?searchString=codex-etapi-probe-no-match'
+  '/api/quick-search?searchString=codex-etapi-probe-no-match'
   /api/recent-changes/root
 )
 
@@ -189,4 +179,4 @@ for endpoint in "${safe_gets[@]}"; do
   passed=$((passed + 1))
 done
 
-printf 'summary: %d safe authenticated probes passed; destructive/parameterized endpoints not executed\n' "$passed"
+printf 'summary: %d safe authenticated probes passed; no destructive endpoints executed\n' "$passed"

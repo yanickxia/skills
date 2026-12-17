@@ -4,6 +4,7 @@ set -euo pipefail
 timeout=${TRILIUM_CURL_TIMEOUT:-12}
 url=${TRILIUM_URL:-}
 token=${TRILIUM_TOKEN:-}
+run_calendar=${TRILIUM_VALIDATE_CALENDAR:-0}
 run_import=${TRILIUM_VALIDATE_IMPORT:-0}
 run_backup=${TRILIUM_VALIDATE_BACKUP:-0}
 run_auth=${TRILIUM_PASSWORD:+1}
@@ -42,9 +43,11 @@ Usage: TRILIUM_URL=http://localhost:37840 TRILIUM_TOKEN=... scripts/validate-liv
 Runs a live ETAPI validation against a Trilium server.
 
 Optional:
+  TRILIUM_VALIDATE_CALENDAR=1 include calendar and inbox GETs (may create permanent notes)
   TRILIUM_VALIDATE_IMPORT=1   include POST /notes/{noteId}/import
   TRILIUM_VALIDATE_BACKUP=1   include PUT /backup/{backupName}
   TRILIUM_PASSWORD=...        validate /auth/login using a temporary token
+  TRILIUM_TOTP_TOKEN=...      current code if password login requires TOTP
   TRILIUM_CURL_TIMEOUT=12     per-request timeout in seconds
 USAGE
 }
@@ -73,25 +76,18 @@ die() {
 
 request_to_file() {
   local method=$1 endpoint=$2 outfile=$3 body=${4:-} content_type=${5:-application/json}
-  local code
+  set --
   if [[ -n "$body" ]]; then
-    code=$(curl -sS --fail-with-body --max-time "$timeout" -o "$outfile" -w '%{http_code}' \
-      -X "$method" "$url$endpoint" \
-      -H "Authorization: $token" \
-      -H "Content-Type: $content_type" \
-      --data-binary "$body")
-  else
-    code=$(curl -sS --fail-with-body --max-time "$timeout" -o "$outfile" -w '%{http_code}' \
-      -X "$method" "$url$endpoint" \
-      -H "Authorization: $token")
+    set -- -H "Content-Type: $content_type" --data-binary "$body"
   fi
-  printf '%s' "$code"
+  curl -sS --fail-with-body --max-time "$timeout" -o "$outfile" -w '%{http_code}' \
+    -X "$method" "$url$endpoint" -H "Authorization: $token" "$@"
 }
 
 request_json() {
   local method=$1 endpoint=$2 body=${3:-}
   local outfile="$tmpdir/response.json"
-  request_to_file "$method" "$endpoint" "$outfile" "$body" >/dev/null
+  request_to_file "$method" "$endpoint" "$outfile" "$body" >/dev/null || return 1
   cat "$outfile"
 }
 
@@ -139,13 +135,28 @@ app_info=$(request_json GET /etapi/app-info)
 jq -e '.appVersion and .dbVersion' >/dev/null <<<"$app_info" || die 'app-info response is missing version fields'
 pass 'GET /app-info'
 
+# v0.107.0 and v0.108.1 share the same OpenAPI. Keep the older smoke tests
+# usable on pre-0.107 servers, which may lack some of these operations.
+current_api=1
+version=$(jq -r .appVersion <<<"$app_info")
+if [[ "$version" =~ ^v?0\.([0-9]+)\. ]] && (( BASH_REMATCH[1] < 107 )); then
+  current_api=0
+  skip 'v0.107+ checks' "server version $version"
+else
+  request_json GET '/etapi/metrics?format=json' | jq -e '.version and .database and .statistics' >/dev/null
+  request_to_file GET /etapi/metrics "$tmpdir/metrics" >/dev/null
+  grep -q '^trilium_info{' "$tmpdir/metrics" || die 'expected Prometheus metrics'
+  pass 'GET /metrics (JSON and Prometheus)'
+fi
+
 if [[ "$run_auth" == "1" ]]; then
   [[ -n "${TRILIUM_PASSWORD:-}" ]] || die 'TRILIUM_PASSWORD is required when TRILIUM_VALIDATE_AUTH=1'
-  login_body=$(jq -nc --arg password "$TRILIUM_PASSWORD" '{password:$password}')
-  login_json=$(curl -sS --fail-with-body --max-time "$timeout" -X POST "$url/etapi/auth/login" \
-    -H 'Content-Type: application/json' --data-binary "$login_body")
+  login_json=$(jq -nc '{password:env.TRILIUM_PASSWORD, tokenName:"ETAPI validation"}
+    + (if env.TRILIUM_TOTP_TOKEN then {totpToken:env.TRILIUM_TOTP_TOKEN} else {} end)' |
+    curl -sS --fail-with-body --max-time "$timeout" "$url/etapi/auth/login" \
+      -H 'Content-Type: application/json' --data-binary @-)
   temp_token=$(jq -r '.authToken // empty' <<<"$login_json")
-  [[ -n "$temp_token" ]] || die 'POST /auth/login did not return authToken'
+  [[ -n "$temp_token" && "$temp_token" != "$token" ]] || die 'POST /auth/login did not return a new token'
   pass 'POST /auth/login'
   logout_code=$(curl -sS --fail-with-body --max-time "$timeout" -o "$tmpdir/logout.out" -w '%{http_code}' \
     -X POST "$url/etapi/auth/logout" -H "Authorization: $temp_token")
@@ -157,25 +168,29 @@ else
 fi
 
 parent_json=$(request_json POST /etapi/create-note "$(jq -nc --arg title "Codex ETAPI Parent $marker" '{parentNoteId:"root", title:$title, type:"book", content:""}')")
-parent_id=$(jq -r '.note.noteId' <<<"$parent_json")
+parent_id=$(jq -er '.note.noteId' <<<"$parent_json")
 [[ -n "$parent_id" && "$parent_id" != "null" ]] || die 'parent note was not created'
 created_notes=("$parent_id" "${created_notes[@]:-}")
 pass 'POST /create-note parent'
 
 second_json=$(request_json POST /etapi/create-note "$(jq -nc --arg title "Codex ETAPI Second Parent $marker" '{parentNoteId:"root", title:$title, type:"book", content:""}')")
-second_parent_id=$(jq -r '.note.noteId' <<<"$second_json")
+second_parent_id=$(jq -er '.note.noteId' <<<"$second_json")
 created_notes=("$second_parent_id" "${created_notes[@]:-}")
 pass 'POST /create-note second parent'
 
 child_json=$(request_json POST /etapi/create-note "$(jq -nc --arg parent "$parent_id" --arg title "Codex ETAPI Child $marker" --arg content "<p>initial $marker</p>" '{parentNoteId:$parent, title:$title, type:"text", content:$content}')")
-child_id=$(jq -r '.note.noteId' <<<"$child_json")
+child_id=$(jq -er '.note.noteId' <<<"$child_json")
 created_notes=("$child_id" "${created_notes[@]:-}")
 pass 'POST /create-note child'
 
 request_json GET "/etapi/notes/$child_id" | jq -e --arg id "$child_id" '.noteId == $id' >/dev/null
 pass 'GET /notes/{noteId}'
 
-request_json PATCH "/etapi/notes/$child_id" "$(jq -nc --arg title "Codex ETAPI Child Renamed $marker" '{title:$title}')" | jq -e --arg marker "$marker" '.title | contains($marker)' >/dev/null
+note_patch=$(jq -nc --arg title "Codex ETAPI Child Renamed $marker" '{title:$title}')
+if (( current_api )); then
+  note_patch=$(jq -c '.utcDateModified = "2025-12-01 01:02:03.456Z"' <<<"$note_patch")
+fi
+request_json PATCH "/etapi/notes/$child_id" "$note_patch" | jq -e --argjson patch "$note_patch" 'contains($patch)' >/dev/null
 pass 'PATCH /notes/{noteId}'
 
 expect_code PUT "/etapi/notes/$child_id/content" 204 "<p>updated $marker</p>" text/plain
@@ -196,7 +211,7 @@ pass 'GET /notes'
 request_json GET "/etapi/notes/history?ancestorNoteId=$parent_id" | jq -e 'type == "array"' >/dev/null
 pass 'GET /notes/history'
 
-expect_code POST "/etapi/notes/$child_id/revision?format=markdown" 204
+expect_code POST "/etapi/notes/$child_id/revision" 204
 pass 'POST /notes/{noteId}/revision'
 
 revisions_json=$(request_json GET "/etapi/notes/$child_id/revisions")
@@ -217,7 +232,7 @@ request_json GET "/etapi/notes/$child_id/attachments" | jq -e 'type == "array"' 
 pass 'GET /notes/{noteId}/attachments'
 
 attachment_json=$(request_json POST /etapi/attachments "$(jq -nc --arg owner "$child_id" --arg content "attachment $marker" '{ownerId:$owner, role:"file", mime:"text/plain", title:"codex-etapi.txt", content:$content, position:10}')")
-attachment_id=$(jq -r '.attachmentId' <<<"$attachment_json")
+attachment_id=$(jq -er '.attachmentId' <<<"$attachment_json")
 created_attachments=("$attachment_id" "${created_attachments[@]:-}")
 pass 'POST /attachments'
 
@@ -234,8 +249,23 @@ pass 'GET /attachments/{attachmentId}/content'
 expect_code PUT "/etapi/attachments/$attachment_id/content" 204 "attachment patched $marker" text/plain
 pass 'PUT /attachments/{attachmentId}/content'
 
+if (( current_api )); then
+  file_json=$(request_json POST /etapi/create-note "$(jq -nc --arg parent "$parent_id" \
+    '{parentNoteId:$parent,title:"binary.bin",type:"file",mime:"application/octet-stream",content:""}')")
+  file_id=$(jq -er '.note.noteId' <<<"$file_json")
+  created_notes=("$file_id" "${created_notes[@]}")
+  request_json PATCH "/etapi/attachments/$attachment_id" '{"mime":"application/octet-stream"}' >/dev/null
+  printf '\000\377ETAPI\r\n' > "$tmpdir/binary.in"
+  for resource in "notes/$file_id" "attachments/$attachment_id"; do
+    expect_code PUT "/etapi/$resource/content" 204 "@$tmpdir/binary.in" application/octet-stream
+    request_to_file GET "/etapi/$resource/content" "$tmpdir/binary.out" >/dev/null
+    cmp "$tmpdir/binary.in" "$tmpdir/binary.out" || die "binary mismatch for $resource"
+    pass "binary ${resource%%/*} content round trip"
+  done
+fi
+
 attribute_json=$(request_json POST /etapi/attributes "$(jq -nc --arg note "$child_id" --arg value "$marker" '{noteId:$note,type:"label",name:"codexEtapiTest",value:$value,isInheritable:false,position:10}')")
-attribute_id=$(jq -r '.attributeId' <<<"$attribute_json")
+attribute_id=$(jq -er '.attributeId' <<<"$attribute_json")
 created_attributes=("$attribute_id" "${created_attributes[@]:-}")
 pass 'POST /attributes'
 
@@ -246,26 +276,33 @@ request_json PATCH "/etapi/attributes/$attribute_id" '{"value":"patched","positi
 pass 'PATCH /attributes/{attributeId}'
 
 branch_json=$(request_json POST /etapi/branches "$(jq -nc --arg note "$child_id" --arg parent "$second_parent_id" '{noteId:$note,parentNoteId:$parent,prefix:"clone",notePosition:100,isExpanded:false}')")
-branch_id=$(jq -r '.branchId' <<<"$branch_json")
+branch_id=$(jq -er '.branchId' <<<"$branch_json")
 created_branches=("$branch_id" "${created_branches[@]:-}")
 pass 'POST /branches'
 
 request_json GET "/etapi/branches/$branch_id" | jq -e --arg id "$branch_id" '.branchId == $id' >/dev/null
 pass 'GET /branches/{branchId}'
 
-request_json PATCH "/etapi/branches/$branch_id" '{"prefix":"moved","notePosition":110}' | jq -e '.prefix == "moved" and .notePosition == 110' >/dev/null
+branch_patch='{"prefix":"moved","notePosition":110}'
+if (( current_api )); then
+  branch_patch=$(jq -c '.isExpanded = true' <<<"$branch_patch")
+fi
+request_json PATCH "/etapi/branches/$branch_id" "$branch_patch" | jq -e --argjson patch "$branch_patch" 'contains($patch)' >/dev/null
 pass 'PATCH /branches/{branchId}'
 
 expect_code POST "/etapi/refresh-note-ordering/$second_parent_id" 204
 pass 'POST /refresh-note-ordering/{parentNoteId}'
 
-curl -sS --fail-with-body --max-time "$timeout" "$url/etapi/notes/$child_id/export?format=markdown" -H "Authorization: $token" -o "$tmpdir/export-markdown.zip"
-[[ -s "$tmpdir/export-markdown.zip" ]] || die 'markdown export was empty'
-pass 'GET /notes/{noteId}/export markdown'
-
-curl -sS --fail-with-body --max-time "$timeout" "$url/etapi/notes/$child_id/export?format=html" -H "Authorization: $token" -o "$tmpdir/export-html.zip"
-[[ -s "$tmpdir/export-html.zip" ]] || die 'html export was empty'
-pass 'GET /notes/{noteId}/export html'
+formats=(markdown html)
+if (( current_api )); then
+  formats+=(share)
+fi
+for format in "${formats[@]}"; do
+  archive="$tmpdir/export-$format.zip"
+  request_to_file GET "/etapi/notes/$child_id/export?format=$format" "$archive" >/dev/null
+  [[ "$(head -c 2 "$archive")" == "PK" ]] || die "$format export is not a ZIP"
+  pass "GET /notes/{noteId}/export $format"
+done
 
 if [[ "$run_import" == "1" ]]; then
   import_out="$tmpdir/import.out"
@@ -275,47 +312,57 @@ if [[ "$run_import" == "1" ]]; then
   import_code=$(curl -sS --max-time "$timeout" -o "$import_out" -w '%{http_code}' -X POST "$url/etapi/notes/$parent_id/import" \
     -H "Authorization: $token" -H 'Content-Type: application/zip' --data-binary "@$tmpdir/export-markdown.zip" 2>"$import_err" || true)
   [[ "$import_code" == "201" ]] || die "POST /notes/{noteId}/import returned $import_code: $(head -c 200 "$import_err" "$import_out" 2>/dev/null)"
-  imported_id=$(jq -r '.note.noteId' "$import_out")
+  imported_id=$(jq -er '.note.noteId' "$import_out")
   created_notes=("$imported_id" "${created_notes[@]:-}")
   pass 'POST /notes/{noteId}/import'
 else
-  skip 'POST /notes/{noteId}/import' 'set TRILIUM_VALIDATE_IMPORT=1 to include; local 0.103.0 currently times out'
+  skip 'POST /notes/{noteId}/import' 'set TRILIUM_VALIDATE_IMPORT=1 to include'
 fi
 
-today=$(date +%F)
-request_json GET "/etapi/inbox/$today" | jq -e '.noteId' >/dev/null
-pass 'GET /inbox/{date}'
+if [[ "$run_calendar" == "1" ]]; then
+  today=$(date +%F)
+  request_json GET "/etapi/inbox/$today" | jq -e '.noteId' >/dev/null
+  pass 'GET /inbox/{date}'
 
-request_json GET "/etapi/calendar/days/$today" | jq -e '.noteId' >/dev/null
-pass 'GET /calendar/days/{date}'
+  request_json GET "/etapi/calendar/days/$today" | jq -e '.noteId' >/dev/null
+  pass 'GET /calendar/days/{date}'
 
-week=$(date +%G-W%V)
-week_out="$tmpdir/week-note.json"
-week_code=$(curl -sS --max-time "$timeout" -o "$week_out" -w '%{http_code}' "$url/etapi/calendar/weeks/$week" -H "Authorization: $token" || true)
-if [[ "$week_code" == "200" ]]; then
-  jq -e '.noteId' "$week_out" >/dev/null
-  pass 'GET /calendar/weeks/{week}'
-elif jq -e '.code == "WEEK_NOT_FOUND" or .code == "WEEK_INVALID"' "$week_out" >/dev/null 2>&1; then
-  skip 'GET /calendar/weeks/{week}' "$(jq -r '.code' "$week_out")"
+  if (( current_api )); then
+    request_json GET "/etapi/calendar/week-first-day/$today" | jq -e '.noteId' >/dev/null
+    pass 'GET /calendar/week-first-day/{date}'
+  fi
+
+  week=$(date +%G-W%V)
+  week_out="$tmpdir/week-note.json"
+  week_code=$(curl -sS --max-time "$timeout" -o "$week_out" -w '%{http_code}' "$url/etapi/calendar/weeks/$week" -H "Authorization: $token" || true)
+  if [[ "$week_code" == "200" ]]; then
+    jq -e '.noteId' "$week_out" >/dev/null
+    pass 'GET /calendar/weeks/{week}'
+  elif [[ "$week_code" == "404" ]] && jq -e '.code == "WEEK_NOT_FOUND"' "$week_out" >/dev/null 2>&1; then
+    skip 'GET /calendar/weeks/{week}' "$(jq -r '.code' "$week_out")"
+  else
+    die "GET /calendar/weeks/{week} returned $week_code: $(head -c 200 "$week_out")"
+  fi
+
+  month=$(date +%Y-%m)
+  request_json GET "/etapi/calendar/months/$month" | jq -e '.noteId' >/dev/null
+  pass 'GET /calendar/months/{month}'
+
+  year=$(date +%Y)
+  request_json GET "/etapi/calendar/years/$year" | jq -e '.noteId' >/dev/null
+  pass 'GET /calendar/years/{year}'
 else
-  die "GET /calendar/weeks/{week} returned $week_code: $(head -c 200 "$week_out")"
+  skip 'calendar and inbox' 'set TRILIUM_VALIDATE_CALENDAR=1 to allow persistent note creation'
 fi
-
-month=$(date +%Y-%m)
-request_json GET "/etapi/calendar/months/$month" | jq -e '.noteId' >/dev/null
-pass 'GET /calendar/months/{month}'
-
-year=$(date +%Y)
-request_json GET "/etapi/calendar/years/$year" | jq -e '.noteId' >/dev/null
-pass 'GET /calendar/years/{year}'
 
 deleted_json=$(request_json POST /etapi/create-note "$(jq -nc --arg parent "$parent_id" --arg title "Codex ETAPI Undelete $marker" '{parentNoteId:$parent, title:$title, type:"text", content:"<p>deleted</p>"}')")
-deleted_note_id=$(jq -r '.note.noteId' <<<"$deleted_json")
+deleted_note_id=$(jq -er '.note.noteId' <<<"$deleted_json")
 expect_code DELETE "/etapi/notes/$deleted_note_id" 204
 pass 'DELETE /notes/{noteId}'
 undelete_json=$(request_json POST "/etapi/notes/$deleted_note_id/undelete")
-jq -e --arg id "$deleted_note_id" '.success == true or .note.noteId == $id or .noteId == $id' >/dev/null <<<"$undelete_json"
 created_notes=("$deleted_note_id" "${created_notes[@]:-}")
+jq -e --arg id "$deleted_note_id" '.success == true or .note.noteId == $id or .noteId == $id' >/dev/null <<<"$undelete_json"
+request_json GET "/etapi/notes/$deleted_note_id" | jq -e --arg id "$deleted_note_id" '.noteId == $id' >/dev/null
 pass 'POST /notes/{noteId}/undelete'
 
 expect_code DELETE "/etapi/branches/$branch_id" 204
