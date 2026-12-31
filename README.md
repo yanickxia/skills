@@ -14,6 +14,7 @@ Each directory under `skills/<category>/` is a self-contained skill with its own
 | Search | [serpapi-search](skills/search/serpapi-search/) | Structured SERP data from 100+ engines (Google, Bing, Baidu, YouTube, DuckDuckGo) via the SerpApi REST API. |
 | Search | [youcom-search](skills/search/youcom-search/) | Cited web search and batch URL content extraction (up to 10 URLs per call) via the You.com API. |
 | Knowledge | [trilium-etapi](skills/knowledge/trilium-etapi/) | Interact with a Trilium Notes server via the ETAPI REST API — notes, branches, attributes, attachments, day/week/month notes. |
+| Tools | [douyin-tiktok-api](skills/tools/douyin-tiktok-api/) | Use a self-hosted DTK v5 OpenAPI/REST API — Douyin/TikTok parsing, tasks, NAS media downloads, transcription, archives, and instance health. |
 
 ## Installing with `npx skills`
 
@@ -61,8 +62,10 @@ skills/
 │   ├── brave-search/
 │   ├── serpapi-search/
 │   └── youcom-search/
-└── knowledge/
-    └── trilium-etapi/
+├── knowledge/
+│   └── trilium-etapi/
+└── tools/
+    └── douyin-tiktok-api/
 
 skills/<category>/<skill-name>/
 ├── SKILL.md          # entry point (name, description, content)

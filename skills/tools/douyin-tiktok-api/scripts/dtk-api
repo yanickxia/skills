@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""Discover and call a Douyin_TikTok_Download_API v5 instance via OpenAPI.
+
+Only Python's standard library is required. DTK_BASE_URL and DTK_API_KEY are
+read from the environment; the API key is never written to the spec cache.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+USER_AGENT = "dtk-openapi-skill/0.1"
+
+
+class ClientError(Exception):
+    """A configuration, discovery, or transport error safe to show to a user."""
+
+
+class TransportError(ClientError):
+    """A request failed before a complete response arrived."""
+
+
+@dataclass
+class Operation:
+    method: str
+    path: str
+    value: dict[str, Any]
+    path_item: dict[str, Any]
+
+    @property
+    def operation_id(self) -> str:
+        return self.value.get("operationId", "")
+
+    @property
+    def summary(self) -> str:
+        return self.value.get("summary", "")
+
+    def parameters(self) -> list[dict[str, Any]]:
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for parameter in [
+            *self.path_item.get("parameters", []),
+            *self.value.get("parameters", []),
+        ]:
+            if isinstance(parameter, dict) and "name" in parameter and "in" in parameter:
+                merged[(parameter["name"], parameter["in"])] = parameter
+        return list(merged.values())
+
+
+@dataclass
+class Response:
+    status: int
+    headers: Any
+    body: bytes
+    content_type: str
+    output: str | None = None
+    bytes_written: int = 0
+
+    def json(self) -> Any:
+        if self.output is not None:
+            raise ClientError("A saved response cannot be inspected as an in-memory JSON body")
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ClientError(f"Expected a JSON response but received {self.content_type or 'unknown content'}") from exc
+
+
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Do not forward API credentials to a different origin via a redirect."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and origin(req.full_url) != origin(redirected.full_url):
+            raise ClientError("Refusing a cross-origin redirect; check DTK_BASE_URL")
+        return redirected
+
+
+OPENER = urllib.request.build_opener(SameOriginRedirects())
+
+
+def origin(url: str) -> tuple[str, str | None, int | None]:
+    parsed = urllib.parse.urlsplit(url)
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    return parsed.scheme.lower(), parsed.hostname, parsed.port or default_port
+
+
+def base_url(args: argparse.Namespace) -> str:
+    value = (args.base_url or "").strip().rstrip("/")
+    if not value:
+        raise ClientError("Set DTK_BASE_URL, for example https://dtk.vnet.yanick.site")
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ClientError("DTK_BASE_URL must be an absolute http(s) URL without query or fragment")
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ClientError("DTK_BASE_URL must not contain credentials, a query string, or a fragment")
+    return value
+
+
+def spec_url(args: argparse.Namespace) -> str:
+    query = urllib.parse.urlencode({"lang": args.lang}) if args.lang else ""
+    return f"{base_url(args)}/openapi.json" + (f"?{query}" if query else "")
+
+
+def cache_file(args: argparse.Namespace) -> Path:
+    configured = os.environ.get("DTK_OPENAPI_CACHE")
+    if configured:
+        return Path(configured).expanduser()
+    digest = hashlib.sha256(spec_url(args).encode("utf-8")).hexdigest()[:20]
+    return Path(tempfile.gettempdir()) / f"dtk-openapi-{digest}.json"
+
+
+def request(
+    url: str,
+    *,
+    method: str = "GET",
+    timeout: float,
+    api_key: str | None = None,
+    body: bytes | None = None,
+    output: Path | None = None,
+    accept: str = "*/*",
+) -> Response:
+    headers = {"Accept": accept, "User-Agent": USER_AGENT}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+    temporary: str | None = None
+    try:
+        with OPENER.open(req, timeout=timeout) as remote:
+            content_type = remote.headers.get("Content-Type", "")
+            if output is None:
+                return Response(remote.status, remote.headers, remote.read(), content_type)
+            if not output.parent.is_dir():
+                raise ClientError(f"Output directory does not exist: {output.parent}")
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", dir=output.parent, prefix=f".{output.name}.", delete=False
+                ) as target:
+                    temporary = target.name
+                    shutil.copyfileobj(remote, target, length=1024 * 1024)
+                    size = target.tell()
+                Path(temporary).replace(output)
+                temporary = None
+                return Response(
+                    remote.status,
+                    remote.headers,
+                    b"",
+                    content_type,
+                    output=str(output),
+                    bytes_written=size,
+                )
+            finally:
+                if temporary is not None:
+                    Path(temporary).unlink(missing_ok=True)
+    except urllib.error.HTTPError as exc:
+        return Response(exc.code, exc.headers, exc.read(), exc.headers.get("Content-Type", ""))
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise TransportError(f"Cannot reach the DTK instance: {reason}") from exc
+    except TimeoutError as exc:
+        raise TransportError(f"Request timed out after {timeout:g}s") from exc
+    except (http.client.HTTPException, ConnectionError) as exc:
+        raise TransportError(f"HTTP connection failed before the response completed: {exc}") from exc
+
+
+def validate_document(document: Any) -> dict[str, Any]:
+    if not isinstance(document, dict) or not isinstance(document.get("paths"), dict):
+        raise ClientError("The OpenAPI document has no paths object")
+    return document
+
+
+def load_spec(args: argparse.Namespace, *, refresh: bool = False) -> tuple[dict[str, Any], str]:
+    local = args.openapi
+    if local:
+        source = str(Path(local).expanduser())
+        try:
+            return validate_document(json.loads(Path(source).read_text(encoding="utf-8"))), source
+        except OSError as exc:
+            raise ClientError(f"Cannot read OpenAPI document {source}: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ClientError(f"Invalid OpenAPI JSON in {source}: {exc}") from exc
+
+    source = spec_url(args)
+    cache = cache_file(args)
+    if not refresh and args.cache_ttl > 0 and cache.is_file():
+        try:
+            if time.time() - cache.stat().st_mtime <= args.cache_ttl:
+                return validate_document(json.loads(cache.read_text(encoding="utf-8"))), source
+        except (OSError, json.JSONDecodeError, ClientError):
+            pass
+
+    # Fetching the public spec is idempotent. Some HTTP/1.1 peers close a
+    # large JSON response early, so retry only this discovery request. Never
+    # apply this retry policy to content/API calls, whose GETs may queue work.
+    document: dict[str, Any] | None = None
+    last_error: TransportError | None = None
+    for attempt in range(3):
+        try:
+            response = request(source, timeout=args.timeout, accept="application/json")
+            document = read_json_response(response, "fetch the OpenAPI document")
+            break
+        except TransportError as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.1 * (attempt + 1))
+    if document is None:
+        raise last_error or ClientError("Could not fetch the OpenAPI document")
+    validate_document(document)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        temporary = cache.with_name(f".{cache.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(cache)
+    except OSError:
+        # Discovery and calls still work when the temporary cache is read-only.
+        pass
+    return document, source
+
+
+def read_json_response(response: Response, action: str) -> Any:
+    try:
+        document = response.json()
+    except ClientError as exc:
+        raise ClientError(f"Could not {action} (HTTP {response.status}): {exc}") from exc
+    if response.status >= 400:
+        code = error_code(document, response.status)
+        raise ClientError(f"Could not {action}: HTTP {response.status} {code}")
+    return document
+
+
+def operations(document: dict[str, Any]) -> list[Operation]:
+    found: list[Operation] = []
+    for path, path_item in document["paths"].items():
+        if not isinstance(path_item, dict):
+            continue
+        for method, value in path_item.items():
+            if method.lower() in HTTP_METHODS and isinstance(value, dict):
+                found.append(Operation(method.upper(), path, value, path_item))
+    return found
+
+
+def resolve_operation(document: dict[str, Any], selector: str) -> Operation:
+    candidates = operations(document)
+    by_id = [operation for operation in candidates if operation.operation_id == selector]
+    if by_id:
+        return by_id[0]
+    if " " in selector.strip():
+        method, path = selector.strip().split(None, 1)
+        matches = [
+            operation
+            for operation in candidates
+            if operation.method == method.upper() and operation.path == path.strip()
+        ]
+    elif selector.startswith("/"):
+        matches = [operation for operation in candidates if operation.path == selector]
+    else:
+        matches = []
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        choices = ", ".join(f"{operation.method} {operation.path}" for operation in matches)
+        raise ClientError(f"Operation is ambiguous; use METHOD /path: {choices}")
+    raise ClientError(f"Unknown operation: {selector}. Use 'list [FILTER]' to discover operations.")
+
+
+def pointer(document: dict[str, Any], reference: str) -> Any:
+    if not reference.startswith("#/"):
+        raise ClientError(f"Only local OpenAPI references are supported, got {reference}")
+    value: Any = document
+    for part in reference[2:].split("/"):
+        key = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(value, dict) or key not in value:
+            raise ClientError(f"Broken OpenAPI reference: {reference}")
+        value = value[key]
+    return value
+
+
+def resolved(value: Any, document: dict[str, Any], trail: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, list):
+        return [resolved(item, document, trail) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "$ref" in value:
+        reference = value["$ref"]
+        if reference in trail:
+            return {"$ref": reference}
+        target = resolved(pointer(document, reference), document, (*trail, reference))
+        siblings = {key: item for key, item in value.items() if key != "$ref"}
+        if not siblings:
+            return target
+        if isinstance(target, dict):
+            return {**target, **resolved(siblings, document, trail)}
+    return {key: resolved(item, document, trail) for key, item in value.items()}
+
+
+def effective_schema(schema: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
+    current = resolved(schema, document)
+    if not isinstance(current, dict):
+        return {}
+    if current.get("type") or current.get("enum"):
+        return current
+    alternatives = current.get("anyOf") or current.get("oneOf")
+    if isinstance(alternatives, list):
+        non_null = [item for item in alternatives if isinstance(item, dict) and item.get("type") != "null"]
+        if len(non_null) == 1:
+            replacement = non_null[0]
+            return {**current, **replacement}
+    return current
+
+
+def typed_value(raw: str, schema: dict[str, Any], document: dict[str, Any], label: str) -> Any:
+    current = effective_schema(schema, document)
+    value_type = current.get("type")
+    if isinstance(value_type, list):
+        value_type = next((item for item in value_type if item != "null"), None)
+    try:
+        if value_type == "string" or (not value_type and current.get("enum")):
+            value: Any = raw
+        elif value_type == "boolean":
+            lowered = raw.lower()
+            if lowered not in {"true", "false"}:
+                raise ValueError("expected true or false")
+            value = lowered == "true"
+        elif value_type == "integer":
+            if not re.fullmatch(r"[+-]?\d+", raw):
+                raise ValueError("expected an integer")
+            value = int(raw)
+        elif value_type == "number":
+            value = float(raw)
+            if not math.isfinite(value):
+                raise ValueError("expected a finite number")
+        elif value_type in {"array", "object"} or not value_type:
+            value = json.loads(raw)
+        elif value_type == "null":
+            if raw != "null":
+                raise ValueError("expected null")
+            value = None
+        else:
+            value = raw
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ClientError(f"Invalid value for {label}: {exc}") from exc
+    choices = current.get("enum")
+    if choices and value not in choices:
+        raise ClientError(f"Invalid value for {label}: expected one of {choices}")
+    return value
+
+
+def assignments(entries: list[str], option: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise ClientError(f"{option} expects NAME=VALUE, got {entry!r}")
+        name, value = entry.split("=", 1)
+        if not name:
+            raise ClientError(f"{option} expects a non-empty NAME")
+        result[name] = value
+    return result
+
+
+def query_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        raise ClientError("null is not a valid path or query value; omit the optional parameter instead")
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return str(value)
+
+
+def json_body(args: argparse.Namespace, operation: Operation, document: dict[str, Any]) -> bytes | None:
+    content = operation.value.get("requestBody", {}).get("content", {})
+    media = content.get("application/json")
+    if args.body is not None and args.field:
+        raise ClientError("Use either --body or --field, not both")
+    if args.body is None and not args.field:
+        return None
+    if not isinstance(media, dict):
+        raise ClientError(f"{operation.method} {operation.path} has no application/json request body")
+
+    schema = media.get("schema", {})
+    if args.body is not None:
+        try:
+            if args.body.startswith("@"):
+                if args.body == "@-":
+                    raw = sys.stdin.read()
+                else:
+                    raw = Path(args.body[1:]).expanduser().read_text(encoding="utf-8")
+            else:
+                raw = args.body
+            payload = json.loads(raw)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ClientError(f"Invalid --body JSON: {exc}") from exc
+    else:
+        current = effective_schema(schema, document)
+        properties = current.get("properties", {})
+        supplied = assignments(args.field, "--field")
+        unknown = sorted(set(supplied) - set(properties)) if properties else []
+        if unknown:
+            raise ClientError(f"Unknown request body field(s): {', '.join(unknown)}. Use 'show' to inspect them.")
+        payload = {
+            name: typed_value(raw, properties.get(name, {}), document, f"body.{name}")
+            for name, raw in supplied.items()
+        }
+
+    current = effective_schema(schema, document)
+    if isinstance(payload, dict) and current.get("required"):
+        missing = [name for name in current["required"] if name not in payload]
+        if missing:
+            raise ClientError(f"Missing required request body field(s): {', '.join(missing)}")
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def call_url(
+    args: argparse.Namespace,
+    operation: Operation,
+    document: dict[str, Any],
+    *,
+    task_id: str | None = None,
+) -> tuple[str, bytes | None]:
+    path_values = assignments(args.path_param or [], "--path-param")
+    query_values = assignments(args.query or [], "--query")
+    if task_id is not None:
+        path_values = {"task_id": task_id}
+        query_values = {}
+    parameters = {(item["name"], item["in"]): item for item in operation.parameters()}
+    unknown_path = sorted(set(path_values) - {name for name, where in parameters if where == "path"})
+    unknown_query = sorted(set(query_values) - {name for name, where in parameters if where == "query"})
+    if unknown_path:
+        raise ClientError(f"Unknown path parameter(s): {', '.join(unknown_path)}")
+    if unknown_query:
+        raise ClientError(f"Unknown query parameter(s): {', '.join(unknown_query)}. Use 'show' to inspect them.")
+
+    path = operation.path
+    for name in re.findall(r"\{([^{}]+)\}", path):
+        if name not in path_values:
+            raise ClientError(f"Missing required path parameter: --path-param {name}=VALUE")
+        parameter = parameters.get((name, "path"), {})
+        value = typed_value(path_values[name], parameter.get("schema", {}), document, f"path.{name}")
+        path = path.replace("{" + name + "}", urllib.parse.quote(query_text(value), safe=""))
+
+    query: dict[str, Any] = {}
+    for name, raw in query_values.items():
+        parameter = parameters[(name, "query")]
+        query[name] = typed_value(raw, parameter.get("schema", {}), document, f"query.{name}")
+    for (name, where), parameter in parameters.items():
+        if where == "query" and parameter.get("required") and name not in query:
+            raise ClientError(f"Missing required query parameter: --query {name}=VALUE")
+    if args.lang and ("lang", "query") in parameters and "lang" not in query:
+        query["lang"] = args.lang
+    encoded_query = {
+        name: [query_text(item) for item in value] if isinstance(value, list) else query_text(value)
+        for name, value in query.items()
+    }
+    encoded = urllib.parse.urlencode(encoded_query, doseq=True)
+    url = base_url(args) + path + (f"?{encoded}" if encoded else "")
+    return url, None if task_id is not None else json_body(args, operation, document)
+
+
+def error_code(payload: Any, status: int) -> str:
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        return str(payload["error"].get("code", f"HTTP_{status}"))
+    return f"HTTP_{status}"
+
+
+def emit(response: Response) -> int:
+    payload: Any = None
+    if response.output is not None:
+        print(json.dumps({
+            "status": response.status,
+            "output": response.output,
+            "bytes": response.bytes_written,
+        }, ensure_ascii=False, indent=2))
+    elif response.body:
+        content_type = response.content_type.lower()
+        stripped = response.body.lstrip()
+        if "json" in content_type or stripped.startswith((b"{", b"[")):
+            try:
+                payload = response.json()
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            except ClientError:
+                sys.stdout.buffer.write(response.body)
+                if not response.body.endswith(b"\n"):
+                    sys.stdout.buffer.write(b"\n")
+        else:
+            sys.stdout.buffer.write(response.body)
+            if not response.body.endswith(b"\n"):
+                sys.stdout.buffer.write(b"\n")
+    if response.status >= 400:
+        request_id = response.headers.get("X-Request-ID", "")
+        retry_after = response.headers.get("Retry-After", "")
+        details = f"HTTP {response.status} {error_code(payload, response.status)}"
+        if request_id:
+            details += f"; request_id={request_id}"
+        if retry_after:
+            details += f"; retry_after={retry_after}"
+        print(f"API request failed: {details}", file=sys.stderr)
+        return 1
+    if isinstance(payload, dict) and payload.get("success") is False:
+        return 1
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        if payload["data"].get("state") == "failed":
+            return 1
+    return 0
+
+
+def command_call(args: argparse.Namespace) -> int:
+    if args.follow and args.output:
+        raise ClientError("--output cannot be combined with --follow; save the submitted or finished JSON in a separate call")
+    document, _ = load_spec(args)
+    operation = resolve_operation(document, args.operation)
+    url, body = call_url(args, operation, document)
+    response = request(
+        url,
+        method=operation.method,
+        timeout=args.timeout,
+        api_key=args.api_key,
+        body=body,
+        output=None if args.follow else args.output,
+    )
+    if not args.follow or response.status != 202 or response.status >= 400:
+        return emit(response)
+
+    submitted = response.json()
+    task_id = submitted.get("data", {}).get("task_id") if isinstance(submitted, dict) else None
+    if not isinstance(task_id, str) or not task_id:
+        return emit(response)
+    task_operation = resolve_operation(document, "GET /api/v1/tasks/{task_id}")
+    deadline = time.monotonic() + args.follow_timeout
+    latest = response
+    while True:
+        url, _ = call_url(args, task_operation, document, task_id=task_id)
+        try:
+            latest = request(url, timeout=args.timeout, api_key=args.api_key)
+        except ClientError as exc:
+            emit(latest)
+            raise ClientError(f"{exc}; task_id={task_id}; poll it again instead of resubmitting") from exc
+        if latest.status >= 400:
+            return emit(latest)
+        payload = latest.json()
+        state = payload.get("data", {}).get("state") if isinstance(payload, dict) else None
+        if state in {"done", "failed"}:
+            return emit(latest)
+        if time.monotonic() >= deadline:
+            result = emit(latest)
+            if result:
+                return result
+            print(f"Task {task_id} is still {state or 'pending'} after {args.follow_timeout:g}s", file=sys.stderr)
+            return 3
+        time.sleep(min(args.poll_interval, max(0, deadline - time.monotonic())))
+
+
+def command_spec(args: argparse.Namespace) -> int:
+    document, source = load_spec(args, refresh=args.refresh)
+    if args.output:
+        output = args.output.expanduser()
+        if not output.parent.is_dir():
+            raise ClientError(f"Output directory does not exist: {output.parent}")
+        output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    info = document.get("info", {})
+    print(json.dumps({
+        "title": info.get("title"),
+        "version": info.get("version"),
+        "openapi": document.get("openapi"),
+        "operations": len(operations(document)),
+        "source": source,
+        "saved_to": str(args.output.expanduser()) if args.output else None,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_list(args: argparse.Namespace) -> int:
+    document, _ = load_spec(args)
+    needle = (args.filter or "").lower()
+    found = [
+        operation for operation in operations(document)
+        if not needle or needle in " ".join([
+            operation.method,
+            operation.path,
+            operation.operation_id,
+            operation.summary,
+            " ".join(operation.value.get("tags", [])),
+        ]).lower()
+    ]
+    if args.json:
+        print(json.dumps([{
+            "operationId": operation.operation_id,
+            "method": operation.method,
+            "path": operation.path,
+            "summary": operation.summary,
+            "tags": operation.value.get("tags", []),
+        } for operation in found], ensure_ascii=False, indent=2))
+    else:
+        for operation in found:
+            print(f"{operation.method}\t{operation.path}\t{operation.summary}\t{operation.operation_id}")
+    return 0
+
+
+def command_show(args: argparse.Namespace) -> int:
+    document, _ = load_spec(args)
+    operation = resolve_operation(document, args.operation)
+    value = {
+        "operationId": operation.operation_id,
+        "method": operation.method,
+        "path": operation.path,
+        "summary": operation.summary,
+        "description": operation.value.get("description"),
+        "tags": operation.value.get("tags", []),
+        "parameters": resolved(operation.parameters(), document),
+        "requestBody": resolved(operation.value.get("requestBody"), document),
+        "security": operation.value.get("security", document.get("security")),
+    }
+    if args.full:
+        value["responses"] = resolved(operation.value.get("responses"), document)
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_schema(args: argparse.Namespace) -> int:
+    document, _ = load_spec(args)
+    schema = document.get("components", {}).get("schemas", {}).get(args.name)
+    if schema is None:
+        raise ClientError(f"Unknown schema: {args.name}")
+    print(json.dumps(resolved(schema, document), ensure_ascii=False, indent=2))
+    return 0
+
+
+def positive(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def nonnegative(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be zero or greater")
+    return number
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(
+        description="Discover and call DTK v5 through its live OpenAPI document.",
+        epilog="Environment: DTK_BASE_URL, DTK_API_KEY, DTK_LANG, DTK_TIMEOUT, DTK_OPENAPI, DTK_SPEC_TTL",
+    )
+    result.add_argument("--base-url", default=os.environ.get("DTK_BASE_URL"), help=argparse.SUPPRESS)
+    result.add_argument("--api-key", default=os.environ.get("DTK_API_KEY"), help=argparse.SUPPRESS)
+    result.add_argument("--openapi", default=os.environ.get("DTK_OPENAPI"), help="Read an OpenAPI JSON file instead of fetching it")
+    result.add_argument("--lang", default=os.environ.get("DTK_LANG", "zh"), help="Default response language (default: zh)")
+    result.add_argument("--timeout", type=positive, default=nonnegative(os.environ.get("DTK_TIMEOUT", "30")), help="HTTP timeout in seconds")
+    result.add_argument("--cache-ttl", type=nonnegative, default=nonnegative(os.environ.get("DTK_SPEC_TTL", "300")), help=argparse.SUPPRESS)
+    commands = result.add_subparsers(dest="command", required=True)
+
+    spec = commands.add_parser("spec", help="Show instance/spec metadata or save the full document")
+    spec.add_argument("--refresh", action="store_true", help="Bypass the cached OpenAPI document")
+    spec.add_argument("--output", type=Path, help="Save the complete OpenAPI JSON here")
+    spec.set_defaults(handler=command_spec)
+
+    listing = commands.add_parser("list", help="List OpenAPI operations, optionally filtered by text")
+    listing.add_argument("filter", nargs="?", help="Case-insensitive text in method, path, ID, tag, or summary")
+    listing.add_argument("--json", action="store_true", help="Emit a JSON array")
+    listing.set_defaults(handler=command_list)
+
+    show = commands.add_parser("show", help="Show one operation with references resolved")
+    show.add_argument("operation", help="Exact operationId or 'METHOD /path'")
+    show.add_argument("--full", action="store_true", help="Include response schemas")
+    show.set_defaults(handler=command_show)
+
+    schema = commands.add_parser("schema", help="Show a component schema with references resolved")
+    schema.add_argument("name")
+    schema.set_defaults(handler=command_schema)
+
+    call = commands.add_parser("call", help="Call one OpenAPI operation")
+    call.add_argument("operation", help="Exact operationId or 'METHOD /path'")
+    call.add_argument("--path-param", action="append", default=[], metavar="NAME=VALUE", help="Set a path parameter; repeatable")
+    call.add_argument("--query", action="append", default=[], metavar="NAME=VALUE", help="Set a query parameter; repeatable")
+    call.add_argument("--field", action="append", default=[], metavar="NAME=VALUE", help="Set a JSON body field; arrays/objects accept JSON")
+    call.add_argument("--body", help="Full JSON request body, @file, or @- for stdin")
+    call.add_argument("--output", type=Path, help="Save the response body, streaming binary files atomically")
+    call.add_argument("--follow", action="store_true", help="For a 202 task response, poll GET /tasks/{task_id}")
+    call.add_argument("--follow-timeout", type=positive, default=90, help="Maximum polling time (default: 90s)")
+    call.add_argument("--poll-interval", type=positive, default=1, help="Delay between task polls (default: 1s)")
+    call.set_defaults(handler=command_call)
+    return result
+
+
+def main() -> int:
+    args = parser().parse_args()
+    if args.command != "call":
+        args.api_key = None  # Never send credentials while fetching or inspecting documentation.
+        args.path_param = []
+        args.query = []
+        args.field = []
+        args.body = None
+    try:
+        return args.handler(args)
+    except ClientError as exc:
+        print(f"dtk-api: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("dtk-api: interrupted; remote work may still be running", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
